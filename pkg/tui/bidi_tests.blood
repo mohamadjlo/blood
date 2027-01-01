@@ -1,0 +1,18 @@
+/// Tests for BiDi and Arabic RTL text leaf helpers in `pkg/tui`.
+namespace tui
+
+priv fn draw_bidi_sample(mut v: View<()>) {
+    v.text_bidi("مرحبا Blood 2027")
+    v.text_rtl("سلام")
+}
+
+test "View.text_bidi and View.text_rtl emit shaped visual text into the declaration buffer" {
+    let pal: Theme = Theme.from(ui.tokens.Theme.Dark, std.sys.ColorDepth.Truecolor)
+    let v: View<()> = View.new<()>(32u64, 80u16, 24u16, pal)
+    draw_bidi_sample(mut v)
+    let out = v.decl.text
+    assert out.contains("Blood")
+    assert out.contains("2027")
+    // Shaped and visually reversed Lam-Alef ligature (U+FEFC) from "سلام" must be present.
+    assert out.contains(bidi.to_visual("سلام", .Rtl))
+}

@@ -138,7 +138,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 ## Systems and testing
 
 - `abi`: C, Metal, WGSL and HLSL headers from Blood structs
-- `agent`: effect-driven AI agent runtime, policy guards, and MCP tool orchestrator
+- `agent`: effect-driven AI agent runtime, policy guards, and MCP tool orchestrator (`agent.openai` for OpenAI-compatible HTTP Chat Completions)
 - `binfmt`: ELF, Mach-O, PE, archives and DWARF line tables
 - `blood_core`: shared types for assets, snapshots and caches
 - `git` (early): reads a local Git repository: index, objects, refs, history, diffs and status
