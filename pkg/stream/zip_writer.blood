@@ -1,0 +1,230 @@
+/// Streaming ZIP archive writer using APPNOTE bit-3 data descriptors (`pkg/zip`-compatible).
+namespace stream
+
+priv const SIG_LOCAL: u32 = 0x0403_4b50u32
+priv const SIG_DATA_DESC: u32 = 0x0807_4b50u32
+priv const SIG_CENTRAL: u32 = 0x0201_4b50u32
+priv const SIG_EOCD: u32 = 0x0605_4b50u32
+priv const FLAG_DESCRIPTOR_UTF8: u16 = 0x0808u16
+priv const NAME_MAX: u64 = 65_535u64
+
+priv struct CentralRecord {
+    path: str
+    method: zip.Method
+    crc32: u32
+    compressed_size: u64
+    uncompressed_size: u64
+    local_offset: u64
+}
+
+priv struct ActiveEntry {
+    path: str
+    method: zip.Method
+    local_offset: u64
+    crc32: u32
+    uncompressed_size: u64
+    compressed_size: u64
+    deflate_buf: Vec<u8>
+}
+
+/// Sequential ZIP writer that streams bytes directly into a caller-provided `std.bytes.Bytes` sink
+/// without holding completed entry payloads in memory.
+pub struct ZipWriter {
+    priv records: Vec<CentralRecord>
+    priv active: Option<ActiveEntry>
+    priv bytes_written: u64
+    priv scratch: std.compress.deflate.CompressScratch
+    priv closed: bool
+}
+
+/// Creates a new streaming `ZipWriter`.
+pub fn ZipWriter.new() -> ZipWriter {
+    ZipWriter {
+        records: [],
+        active: .None,
+        bytes_written: 0u64,
+        scratch: std.compress.deflate.CompressScratch.new(),
+        closed: false,
+    }
+}
+
+/// Returns the number of finalized entries written so far.
+pub fn ZipWriter.entry_count(w: ZipWriter) -> u64 {
+    w.records.len()
+}
+
+priv fn validate_entry_name(path: str) fails { Error } {
+    let n = path.len()
+    if n == 0u64 || n > NAME_MAX {
+        fail Error.InvalidName { len: n }
+    }
+    for i in 0..n {
+        if path.byte(i) == 0u8 {
+            fail Error.InvalidName { len: n }
+        }
+    }
+}
+
+priv fn method_code(m: zip.Method) -> u16 {
+    match m {
+        .Stored => 0u16,
+        .Deflated => 8u16,
+    }
+}
+
+/// Starts a new entry named `path` with compression `method`, writing its local header to `sink`.
+pub fn ZipWriter.begin_entry(
+    mut w: ZipWriter,
+    path: str,
+    method: zip.Method,
+    mut sink: std.bytes.Bytes,
+) fails { Error } {
+    if w.closed {
+        fail Error.ArchiveClosed
+    }
+    if w.active is .Some(_) {
+        fail Error.EntryAlreadyOpen
+    }
+    validate_entry_name(path)?
+    let local_offset = w.bytes_written
+    let start_len = sink.len()
+    sink.push_u32_le(SIG_LOCAL)
+    sink.push_u16_le(20u16) // version needed: 2.0
+    sink.push_u16_le(FLAG_DESCRIPTOR_UTF8)
+    sink.push_u16_le(method_code(method))
+    sink.push_u16_le(0u16) // mod time
+    sink.push_u16_le(0u16) // mod date
+    sink.push_u32_le(0u32) // crc32 in data descriptor
+    sink.push_u32_le(0u32) // compressed size in data descriptor
+    sink.push_u32_le(0u32) // uncompressed size in data descriptor
+    sink.push_u16_le(path.len().to_u16())
+    sink.push_u16_le(0u16) // extra len
+    sink.push_str(path)
+    w.bytes_written += sink.len() - start_len
+    w.active = .Some(ActiveEntry {
+        path: path.clone(),
+        method,
+        local_offset,
+        crc32: 0u32,
+        uncompressed_size: 0u64,
+        compressed_size: 0u64,
+        deflate_buf: [],
+    })
+}
+
+/// Appends one data `chunk` to the currently open entry.
+/// For `zip.Method.Stored`, bytes are written directly into `sink` with zero payload buffering.
+pub fn ZipWriter.write_chunk(
+    mut w: ZipWriter,
+    chunk: [u8],
+    mut sink: std.bytes.Bytes,
+) fails { Error } {
+    if w.closed {
+        fail Error.ArchiveClosed
+    }
+    let .Some(entry) = std.mem.take(mut w.active) else {
+        fail Error.EntryNotOpen
+    }
+    if !chunk.is_empty() {
+        entry.crc32 = std.hash.crc32_from(entry.crc32, chunk)
+        entry.uncompressed_size += chunk.len()
+        match entry.method {
+            .Stored => {
+                sink.push_bytes(chunk)
+                entry.compressed_size += chunk.len()
+                w.bytes_written += chunk.len()
+            },
+            .Deflated => {
+                for i in 0..chunk.len() {
+                    entry.deflate_buf.push(chunk[i])
+                }
+            },
+        }
+    }
+    w.active = .Some(entry)
+}
+
+/// Finalizes the currently open entry and writes its data descriptor into `sink`.
+pub fn ZipWriter.end_entry(mut w: ZipWriter, mut sink: std.bytes.Bytes) fails { Error } {
+    if w.closed {
+        fail Error.ArchiveClosed
+    }
+    let .Some(entry) = std.mem.take(mut w.active) else {
+        fail Error.EntryNotOpen
+    }
+    let compressed_size = entry.compressed_size
+    if entry.method is .Deflated {
+        let comp: Vec<u8> = []
+        let _ = std.compress.deflate.deflate_with_scratch_into(
+            entry.deflate_buf.view_of(),
+            mut w.scratch,
+            mut comp,
+        )
+        compressed_size = comp.len()
+        sink.push_bytes(comp.view_of())
+        w.bytes_written += compressed_size
+    }
+    let desc_start = sink.len()
+    sink.push_u32_le(SIG_DATA_DESC)
+    sink.push_u32_le(entry.crc32)
+    sink.push_u32_le(compressed_size.to_u32())
+    sink.push_u32_le(entry.uncompressed_size.to_u32())
+    w.bytes_written += sink.len() - desc_start
+
+    w.records.push(CentralRecord {
+        path: entry.path,
+        method: entry.method,
+        crc32: entry.crc32,
+        compressed_size,
+        uncompressed_size: entry.uncompressed_size,
+        local_offset: entry.local_offset,
+    })
+}
+
+/// Writes the Central Directory and End-of-Central-Directory record into `sink` and closes `w`.
+pub fn ZipWriter.finish(mut w: ZipWriter, mut sink: std.bytes.Bytes) fails { Error } {
+    if w.closed {
+        fail Error.ArchiveClosed
+    }
+    if w.active is .Some(_) {
+        fail Error.EntryAlreadyOpen
+    }
+    let cd_offset = w.bytes_written
+    let cd_start = sink.len()
+    for i in 0..w.records.len() {
+        let rec = w.records[i]
+        sink.push_u32_le(SIG_CENTRAL)
+        sink.push_u16_le(20u16) // version made by
+        sink.push_u16_le(20u16) // version needed
+        sink.push_u16_le(FLAG_DESCRIPTOR_UTF8)
+        sink.push_u16_le(method_code(rec.method))
+        sink.push_u16_le(0u16) // mod time
+        sink.push_u16_le(0u16) // mod date
+        sink.push_u32_le(rec.crc32)
+        sink.push_u32_le(rec.compressed_size.to_u32())
+        sink.push_u32_le(rec.uncompressed_size.to_u32())
+        sink.push_u16_le(rec.path.len().to_u16())
+        sink.push_u16_le(0u16) // extra len
+        sink.push_u16_le(0u16) // comment len
+        sink.push_u16_le(0u16) // disk start
+        sink.push_u16_le(0u16) // internal attrs
+        sink.push_u32_le(0u32) // external attrs
+        sink.push_u32_le(rec.local_offset.to_u32())
+        sink.push_str(rec.path)
+    }
+    let cd_size = sink.len() - cd_start
+    w.bytes_written += cd_size
+
+    let eocd_start = sink.len()
+    let count16 = w.records.len().to_u16()
+    sink.push_u32_le(SIG_EOCD)
+    sink.push_u16_le(0u16) // disk number
+    sink.push_u16_le(0u16) // cd start disk
+    sink.push_u16_le(count16)
+    sink.push_u16_le(count16)
+    sink.push_u32_le(cd_size.to_u32())
+    sink.push_u32_le(cd_offset.to_u32())
+    sink.push_u16_le(0u16) // comment len
+    w.bytes_written += sink.len() - eocd_start
+    w.closed = true
+}

@@ -31,6 +31,7 @@ Blood's packages. `blood pkg add csv` fetches the matching release; `blood map '
 - `brotli`: Brotli codec
 - `lz4` (early): LZ4 blocks and frames
 - `snappy` (early): Snappy blocks and frames
+- `stream`: bounded streaming decoders (NDJSON, top-level JSON arrays) and streaming ZIP writer
 - `tar`: tar archives (USTAR, PAX and GNU)
 - `xz` (early): XZ and LZMA2
 - `zip`: ZIP archives
@@ -67,6 +68,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 ## Text and search
 
 - `ansi`: finds terminal control sequences in text
+- `bidi`: Unicode Bidirectional (UAX #9) reordering and Arabic contextual shaping
 - `diff`: diffs, patches and three-way merges
 - `fuzzy`: scored fuzzy matching for pickers
 - `grammar`: constrains model output to a JSON Schema, regex or EBNF grammar
@@ -136,6 +138,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 ## Systems and testing
 
 - `abi`: C, Metal, WGSL and HLSL headers from Blood structs
+- `agent`: effect-driven AI agent runtime, policy guards, and MCP tool orchestrator
 - `binfmt`: ELF, Mach-O, PE, archives and DWARF line tables
 - `blood_core`: shared types for assets, snapshots and caches
 - `git` (early): reads a local Git repository: index, objects, refs, history, diffs and status

@@ -1,0 +1,7 @@
+/// `agent`: pure-Blood, effect-driven AI agent runtime and MCP tool orchestrator (`caps: []`).
+Package {
+    name: "agent"
+    src: "."
+    caps: []
+    deps: [Dep { name: "mcp" }]
+}

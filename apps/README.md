@@ -13,6 +13,7 @@ Build any app from the repository root with `blood build <entry> -o <name>` (see
 | [`bcsv`](bcsv/) | RFC 4180 CSV/TSV counter, filter, selector, stats, and converter |
 | [`bdev`](bdev/) | Repository developer utility (self-hosting verification and checks) |
 | [`bdiff`](bdiff/) | Diff and unified-patch tool (normal, unified, context, side-by-side, `--apply`) |
+| [`bdoctor`](bdoctor/) | Environment and workspace preflight diagnostics (`--json`, `--wasm`, `--strict`) |
 | [`bdu`](bdu/) | Interactive and scriptable disk usage analyzer |
 | [`bfd`](bfd/) | File finder with `fd`-compatible CLI |
 | [`bfzf`](bfzf/) | Non-interactive stdin-to-stdout fuzzy filter |

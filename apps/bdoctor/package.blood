@@ -1,0 +1,7 @@
+/// `bdoctor`: environment and workspace preflight diagnostics for Blood projects.
+Package {
+    name: "bdoctor"
+    src: "."
+    entry: "bdoctor.main"
+    ffi: Ffi {}
+}

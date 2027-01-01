@@ -1,0 +1,162 @@
+/// Deterministic tests for `pkg/agent`: multi-turn MCP tool calling, policy guards, and budgets.
+namespace agent
+
+priv fn make_read_tool() -> mcp.Tool {
+    mcp.Tool.new("read_note", "Reads a note by id", mcp.Schema.empty_object())
+        .with_annotations(mcp.Tool.Annotations {
+            read_only_hint: .Some(true),
+            destructive_hint: .Some(false),
+        })
+}
+
+priv fn make_delete_tool() -> mcp.Tool {
+    mcp.Tool.new("delete_all", "Deletes all notes permanently", mcp.Schema.empty_object())
+        .with_annotations(mcp.Tool.Annotations {
+            destructive_hint: .Some(true),
+        })
+}
+
+priv layer Model.DirectAnswer: Model {
+    fn complete(_request: Request) -> Response fails { Error } {
+        Response {
+            text: "Blood is ready.",
+            usage: Usage { input_tokens: 12u64, output_tokens: 8u64 },
+            stop_reason: .EndTurn,
+        }
+    }
+}
+
+priv layer Model.TwoStepRead: Model {
+    fn complete(request: Request) -> Response fails { Error } {
+        if request.step == 1u64 {
+            Response {
+                text: "Let me check the note.",
+                tool_calls: [ToolCall { id: "c1", name: "read_note", arguments_json: "{\"id\":1}" }],
+                usage: Usage { input_tokens: 20u64, output_tokens: 10u64 },
+                stop_reason: .ToolUse,
+            }
+        } else {
+            let last = request.messages[request.messages.len() - 1u64]
+            Response {
+                text: "Found: ${last.text}",
+                usage: Usage { input_tokens: 30u64, output_tokens: 12u64 },
+                stop_reason: .EndTurn,
+            }
+        }
+    }
+}
+
+priv layer Model.TriesDestructiveThenRecovers: Model {
+    fn complete(request: Request) -> Response fails { Error } {
+        if request.step == 1u64 {
+            Response {
+                tool_calls: [ToolCall { id: "d1", name: "delete_all", arguments_json: "{}" }],
+                usage: Usage { input_tokens: 15u64, output_tokens: 5u64 },
+                stop_reason: .ToolUse,
+            }
+        } else {
+            let last = request.messages[request.messages.len() - 1u64]
+            assert last.is_error
+            assert last.text.contains("policy denied")
+            Response {
+                text: "Skipped destructive action safely.",
+                usage: Usage { input_tokens: 25u64, output_tokens: 10u64 },
+                stop_reason: .EndTurn,
+            }
+        }
+    }
+}
+
+priv layer Model.InfiniteTools: Model {
+    fn complete(request: Request) -> Response fails { Error } {
+        Response {
+            tool_calls: [ToolCall { id: "loop-${request.step}", name: "read_note", arguments_json: "{}" }],
+            usage: Usage { input_tokens: 10u64, output_tokens: 5u64 },
+            stop_reason: .ToolUse,
+        }
+    }
+}
+
+priv layer ToolExecutor.Notes: ToolExecutor {
+    fn execute(call: ToolCall) -> mcp.Tool.Result {
+        if call.name == "read_note" {
+            mcp.Tool.Result.text("release v0.0.30")
+        } else {
+            mcp.Tool.Result.error("unknown tool: ${call.name}")
+        }
+    }
+}
+
+test "run completes single-turn response and tracks usage" {
+    provide { Model.DirectAnswer, ToolExecutor.Notes } {
+        let res = run(Config { system_prompt: "Be concise." }, "Status?")?
+        assert res.final_text == "Blood is ready."
+        assert res.steps == 1u64
+        assert res.tool_calls_executed == 0u64
+        assert res.usage.total() == 20u64
+        assert res.messages.len() == 3u64
+        assert res.trace.len() == 2u64
+    }
+}
+
+test "run executes MCP tool call and feeds result into next turn" {
+    provide { Model.TwoStepRead, ToolExecutor.Notes } {
+        let cfg = Config { tools: [make_read_tool()] }
+        let res = run(cfg, "Read note 1")?
+        assert res.final_text == "Found: release v0.0.30"
+        assert res.steps == 2u64
+        assert res.tool_calls_executed == 1u64
+        assert res.usage.total() == 72u64
+    }
+}
+
+test "policy blocks destructive MCP tool by default and lets model recover" {
+    provide { Model.TriesDestructiveThenRecovers, ToolExecutor.Notes } {
+        let cfg = Config { tools: [make_read_tool(), make_delete_tool()] }
+        let res = run(cfg, "Clean up")?
+        assert res.final_text == "Skipped destructive action safely."
+        assert res.tool_calls_executed == 0u64
+        let saw_denied = false
+        for i in 0..res.trace.len() {
+            if res.trace[i] is .ToolDenied { .. } {
+                saw_denied = true
+            }
+        }
+        assert saw_denied
+    }
+}
+
+test "policy rejects undeclared and denied tools" {
+    let tools: Vec<mcp.Tool> = [make_read_tool(), make_delete_tool()]
+    let policy = Policy { denied_tools: ["read_note"] }
+    assert policy.check_tool("read_note", tools.view_of()) is .Deny { .. }
+    assert policy.check_tool("ghost_tool", tools.view_of()) is .Deny { .. }
+    let strict_allow = Policy { allowed_tools: ["read_note"], allow_destructive: true }
+    assert strict_allow.check_tool("read_note", tools.view_of()) is .Allow
+    assert strict_allow.check_tool("delete_all", tools.view_of()) is .Deny { .. }
+}
+
+test "run enforces step, tool-call, and token budgets" {
+    provide { Model.InfiniteTools, ToolExecutor.Notes } {
+        let step_cfg = Config {
+            tools: [make_read_tool()],
+            policy: Policy { max_steps: 2u64, max_tool_calls: 10u64 },
+        }
+        let step_err = try run(step_cfg, "go")
+        assert step_err is .Err(Error.StepBudgetExceeded { max_steps: 2u64 })
+
+        let tool_cfg = Config {
+            tools: [make_read_tool()],
+            policy: Policy { max_steps: 5u64, max_tool_calls: 1u64 },
+        }
+        let tool_err = try run(tool_cfg, "go")
+        assert tool_err is .Err(Error.ToolBudgetExceeded { max_tool_calls: 1u64 })
+
+        let tok_cfg = Config {
+            tools: [make_read_tool()],
+            policy: Policy { max_steps: 5u64, max_tokens: .Some(20u64) },
+        }
+        let tok_err = try run(tok_cfg, "go")
+        assert tok_err is .Err(Error.TokenBudgetExceeded { .. })
+    }
+}

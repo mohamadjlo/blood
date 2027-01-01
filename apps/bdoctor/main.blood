@@ -1,0 +1,89 @@
+/// CLI entry point for `bdoctor`.
+namespace bdoctor
+
+pub const VERSION_TRIPLE: str = "0.1.0"
+pub const VERSION: str = "bdoctor ${VERSION_TRIPLE}"
+pub const ABOUT: str = "bdoctor ${VERSION_TRIPLE} — environment and workspace preflight checks for Blood"
+
+pub enum Fault {
+    Help
+    Version
+    Usage { message: str }
+}
+
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(short: "d", default: ".", value_name: "DIR", help: "project or workspace directory to inspect") dir: str,
+    @cli.Command(help: "require wasm-ld for WebAssembly builds") wasm: bool,
+    @cli.Command(help: "treat warnings as failures (non-zero exit)") strict: bool,
+    @cli.Command(help: "emit JSON report") json: bool,
+}
+
+priv fn command_spec() -> cli.Spec {
+    let spec: cli.Spec = cli.root("bdoctor", ABOUT.clone())
+    cli.Command.spec<Cli>(mut spec, cli.ROOT_CMD)
+    cli.with_version(move spec, VERSION)
+}
+
+/// Returns the formatted `--help` page.
+pub fn usage_text() -> str {
+    cli.help(command_spec(), cli.ROOT_CMD, cli.HelpLevel.Long)
+}
+
+/// Parses command-line arguments (without argv[0]) into `Config`.
+pub fn parse_args(args: [str]) -> Config fails { Fault } {
+    let raw: Vec<std.bytes.Bytes> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        let b = std.bytes.Bytes.new()
+        b.push_str(args[i])
+        raw.push(move b)
+    }
+    let parsed: Cli = try {
+        let m: cli.Matches = cli.matches_bytes(command_spec(), raw.view_of())?
+        cli.Command.decode<Cli>(m, cli.ROOT_CMD)?
+    } catch {
+        cli.Usage { kind, message, .. } => fail match kind {
+            .Version => Fault.Version,
+            .Help { .. } => Fault.Help,
+            .Completion { .. } => Fault.Help,
+            .Error { .. } => Fault.Usage { message },
+        },
+    }
+    Config {
+        dir: parsed.dir,
+        require_wasm: parsed.wasm,
+        strict: parsed.strict,
+        json: parsed.json,
+    }
+}
+
+/// Runs `bdoctor` with parsed `config` and writes output to `std.sys.Stdio`.
+pub fn run_cli(config: Config) -> u8 needs { Probe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let report = diagnose(config)
+    let text = if config.json { "${render_json(report)}\n" } else { render_text(report) }
+    let _ = std.sys.Stdio.write_out(text) ?? ()
+    if report.ok { 0u8 } else { 1u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Probe.Live } {
+        let args = std.os.args()
+        try {
+            let config = parse_args(args.view_of())?
+            run_cli(config)
+        } catch {
+            Fault.Help => {
+                let _ = std.sys.Stdio.write_out(usage_text()) ?? ()
+                0u8
+            },
+            Fault.Version => {
+                let _ = std.sys.Stdio.write_out("$VERSION\n") ?? ()
+                0u8
+            },
+            Fault.Usage { message } => {
+                std.sys.Stdio.eprintln(message.trim())
+                2u8
+            },
+        }
+    }
+}
