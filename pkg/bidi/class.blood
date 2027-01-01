@@ -1,0 +1,175 @@
+/// Unicode Bidirectional character classes, bracket mirroring, and paragraph direction detection.
+namespace bidi
+
+/// Resolved text direction.
+@derive(Copy, Eq, Show)
+pub enum Direction {
+    Ltr
+    Rtl
+}
+
+/// Requested paragraph base direction.
+@derive(Copy, Eq, Show)
+pub enum BaseDirection {
+    /// Detect from the first strong directional character (UAX #9 P2/P3), falling back to LTR.
+    Auto
+    Ltr
+    Rtl
+}
+
+/// Core UAX #9 bidirectional character classes.
+@derive(Copy, Eq, Show)
+pub enum Class {
+    /// Left-to-Right (Latin, Greek, Cyrillic, CJK, LRM).
+    L
+    /// Right-to-Left (Hebrew, RLM).
+    R
+    /// Arabic Letter (Arabic script letters).
+    Al
+    /// European Number (`0-9`).
+    En
+    /// Arabic-Indic Number (`٠-٩`, `۰-۹`).
+    An
+    /// European Number Separator (`+`, `-`).
+    Es
+    /// European Number Terminator (`#`, `$`, `%`, `°`).
+    Et
+    /// Common Number Separator (`,`, `.`, `:`, `/`).
+    Cs
+    /// Nonspacing Mark (Arabic Tashkeel, Hebrew niqqud, Unicode combining marks).
+    Nsm
+    /// Whitespace (` `, `\t`).
+    Ws
+    /// Other Neutral (brackets, punctuation, symbols).
+    On
+    /// Paragraph Separator (`\n`, `\r`).
+    B
+}
+
+/// Classifies a Unicode scalar into its core UAX #9 `Class`.
+pub fn classify(c: std.text.Char) -> Class {
+    let cp: u32 = c
+    if cp == 0x000Au32 || cp == 0x000Du32 || cp == 0x0085u32 || cp == 0x2029u32 {
+        return .B
+    }
+    if cp == 0x0020u32 || cp == 0x0009u32 || cp == 0x000Cu32 || cp == 0x00A0u32 || (cp >= 0x2000u32 && cp <= 0x200Au32) {
+        return .Ws
+    }
+    if cp == 0x200Eu32 {
+        return .L
+    }
+    if cp == 0x200Fu32 || cp == 0x061Cu32 {
+        return .R
+    }
+    if cp >= 0x0030u32 && cp <= 0x0039u32 {
+        return .En
+    }
+    if (cp >= 0x0660u32 && cp <= 0x0669u32) || (cp >= 0x06F0u32 && cp <= 0x06F9u32) {
+        return .An
+    }
+    if cp == 0x002Bu32 || cp == 0x002Du32 {
+        return .Es
+    }
+    if cp == 0x0023u32 || cp == 0x0024u32 || cp == 0x0025u32 || cp == 0x00B0u32 || cp == 0x066Au32 {
+        return .Et
+    }
+    if cp == 0x002Cu32 || cp == 0x002Eu32 || cp == 0x003Au32 || cp == 0x002Fu32 || cp == 0x060Cu32 {
+        return .Cs
+    }
+    // Combining marks: Unicode Combining Diacritical Marks, Hebrew marks, Arabic Tashkeel & Quranic marks
+    if (cp >= 0x0300u32 && cp <= 0x036Fu32)
+        || (cp >= 0x0591u32 && cp <= 0x05BDu32)
+        || cp == 0x05BFu32
+        || cp == 0x05C1u32
+        || cp == 0x05C2u32
+        || (cp >= 0x0610u32 && cp <= 0x061Au32)
+        || (cp >= 0x064Bu32 && cp <= 0x065Fu32)
+        || cp == 0x0670u32
+        || (cp >= 0x06D6u32 && cp <= 0x06DCu32)
+        || (cp >= 0x06DFu32 && cp <= 0x06E4u32)
+        || (cp >= 0x06E7u32 && cp <= 0x06E8u32)
+        || (cp >= 0x06EAu32 && cp <= 0x06EDu32)
+        || (cp >= 0x08D3u32 && cp <= 0x08FFu32) {
+        return .Nsm
+    }
+    // Arabic script & presentation forms
+    if (cp >= 0x0600u32 && cp <= 0x06FFu32)
+        || (cp >= 0x0750u32 && cp <= 0x077Fu32)
+        || (cp >= 0x08A0u32 && cp <= 0x08D2u32)
+        || (cp >= 0xFB50u32 && cp <= 0xFDFFu32)
+        || (cp >= 0xFE70u32 && cp <= 0xFEFFu32) {
+        return .Al
+    }
+    // Hebrew, Syriac, Thaana, NKo
+    if (cp >= 0x0590u32 && cp <= 0x05FFu32)
+        || (cp >= 0x0700u32 && cp <= 0x074Fu32)
+        || (cp >= 0x0780u32 && cp <= 0x07BFu32)
+        || (cp >= 0x07C0u32 && cp <= 0x07FFu32)
+        || (cp >= 0xFB1Du32 && cp <= 0xFB4Fu32) {
+        return .R
+    }
+    // ASCII letters and common LTR scripts
+    if (cp >= 0x0041u32 && cp <= 0x005Au32)
+        || (cp >= 0x0061u32 && cp <= 0x007Au32)
+        || (cp >= 0x00C0u32 && cp <= 0x024Fu32)
+        || (cp >= 0x0370u32 && cp <= 0x052Fu32)
+        || (cp >= 0x1E00u32 && cp <= 0x1EFFu32)
+        || (cp >= 0x3040u32 && cp <= 0x9FFFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7AFu32) {
+        return .L
+    }
+    .On
+}
+
+/// Returns the Unicode mirrored counterpart of `c` in RTL runs (e.g. `(` <-> `)`, `[` <-> `]`).
+pub fn mirror_char(c: std.text.Char) -> std.text.Char {
+    let cp: u32 = c
+    let mapped: u32 = match cp {
+        0x0028u32 => 0x0029u32, // ( -> )
+        0x0029u32 => 0x0028u32, // ) -> (
+        0x003Cu32 => 0x003Eu32, // < -> >
+        0x003Eu32 => 0x003Cu32, // > -> <
+        0x005Bu32 => 0x005Du32, // [ -> ]
+        0x005Du32 => 0x005Bu32, // ] -> [
+        0x007Bu32 => 0x007Du32, // { -> }
+        0x007Du32 => 0x007Bu32, // } -> {
+        0x00ABu32 => 0x00BBu32, // « -> »
+        0x00BBu32 => 0x00ABu32, // » -> «
+        0x2039u32 => 0x203Au32, // ‹ -> ›
+        0x203Au32 => 0x2039u32, // › -> ‹
+        0x27E8u32 => 0x27E9u32, // ⟨ -> ⟩
+        0x27E9u32 => 0x27E8u32, // ⟩ -> ⟨
+        0x300Cu32 => 0x300Du32, // 「 -> 」
+        0x300Du32 => 0x300Cu32, // 」 -> 「
+        0x3010u32 => 0x3011u32, // 【 -> 】
+        0x3011u32 => 0x3010u32, // 】 -> 【
+        _ => cp,
+    }
+    std.text.Char.check(mapped) ?? c
+}
+
+/// Determines paragraph direction from `text` using `base` (UAX #9 P2/P3 first-strong rule).
+pub fn detect_direction(text: str, base: BaseDirection = .Auto) -> Direction {
+    match base {
+        .Ltr => return .Ltr,
+        .Rtl => return .Rtl,
+        .Auto => {},
+    }
+    let at: u64 = 0u64
+    let n = text.len()
+    while at < n {
+        let dec = std.text.decode_char(text, at)
+        match classify(dec.c) {
+            .L => return .Ltr,
+            .R | .Al => return .Rtl,
+            .En | .An | .Es | .Et | .Cs | .Nsm | .Ws | .On | .B => {},
+        }
+        at += dec.len
+    }
+    .Ltr
+}
+
+/// Returns `true` if `text` resolves to a right-to-left base direction.
+pub fn is_rtl_text(text: str) -> bool {
+    detect_direction(text, .Auto) is .Rtl
+}

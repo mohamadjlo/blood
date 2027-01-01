@@ -1,0 +1,215 @@
+/// Bounded incremental top-level JSON array decoder (`[item1, item2, ...]`).
+namespace stream
+
+/// Bounds for `JsonArrayDecoder`.
+@derive(Copy, Eq, Show)
+pub struct ArrayOptions {
+    pub max_item_bytes: u64 = 1_048_576u64
+    pub max_items: Option<u64> = .None
+}
+
+@derive(Copy, Eq)
+priv enum ArrayState {
+    BeforeArray
+    ExpectItemOrEnd
+    InItem
+    AfterItem
+    Done
+}
+
+/// Incrementally splits a top-level JSON array stream into individual JSON items across
+/// arbitrary chunk boundaries, enforcing per-item byte size and total item count bounds.
+pub struct JsonArrayDecoder {
+    priv options: ArrayOptions
+    priv state: ArrayState
+    priv buf: std.bytes.Bytes
+    priv depth: u64
+    priv in_string: bool
+    priv escaped: bool
+    priv items: u64
+}
+
+/// Creates a new `JsonArrayDecoder` with `options`.
+pub fn JsonArrayDecoder.new(options: ArrayOptions = ArrayOptions {}) -> JsonArrayDecoder {
+    JsonArrayDecoder {
+        options,
+        state: .BeforeArray,
+        buf: std.bytes.Bytes.new(),
+        depth: 0u64,
+        in_string: false,
+        escaped: false,
+        items: 0u64,
+    }
+}
+
+/// Number of complete items emitted so far.
+pub fn JsonArrayDecoder.count(d: JsonArrayDecoder) -> u64 {
+    d.items
+}
+
+/// Reports whether the closing `]` of the top-level JSON array has been consumed.
+pub fn JsonArrayDecoder.is_done(d: JsonArrayDecoder) -> bool {
+    d.state is .Done
+}
+
+priv fn is_json_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn flush_item(mut d: JsonArrayDecoder, mut out: Vec<str>) fails { Error } {
+    if d.options.max_items is .Some(limit) {
+        if d.items >= limit {
+            fail Error.TooManyItems { limit }
+        }
+    }
+    let text = std.text.from_utf8_slice(d.buf.view_of()) catch {
+        std.Malformed { at } => {
+            d.buf.clear()
+            fail Error.InvalidUtf8 { at }
+        },
+    }
+    d.buf.clear()
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        fail Error.MalformedJson { message: "empty element in JSON array" }
+    }
+    // Validate JSON syntax strictly before yielding.
+    let _ = std.json.Value.parse(trimmed) catch {
+        e => fail Error.MalformedJson { message: "$e" },
+    }
+    d.items += 1u64
+    out.push(trimmed.clone())
+}
+
+priv fn push_item_byte(mut d: JsonArrayDecoder, b: u8) fails { Error } {
+    if d.buf.len() >= d.options.max_item_bytes {
+        fail Error.LineTooLong { limit: d.options.max_item_bytes }
+    }
+    d.buf.push_byte(b)
+}
+
+/// Feeds `chunk` into `d`, returning all complete JSON item texts completed in this chunk.
+pub fn JsonArrayDecoder.feed(mut d: JsonArrayDecoder, chunk: [u8]) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for i in 0..chunk.len() {
+        let b = chunk[i]
+        match d.state {
+            .BeforeArray => {
+                if is_json_ws(b) {
+                    continue
+                }
+                if b == '[' {
+                    d.state = .ExpectItemOrEnd
+                } else {
+                    fail Error.MalformedJson { message: "expected '[' at start of JSON array" }
+                }
+            },
+            .ExpectItemOrEnd => {
+                if is_json_ws(b) {
+                    continue
+                }
+                if b == ']' {
+                    if d.items == 0u64 {
+                        d.state = .Done
+                    } else {
+                        fail Error.MalformedJson { message: "trailing comma before ']'" }
+                    }
+                } else if b == ',' {
+                    fail Error.MalformedJson { message: "unexpected ',' in JSON array" }
+                } else {
+                    d.state = .InItem
+                    d.depth = 0u64
+                    d.in_string = false
+                    d.escaped = false
+                    push_item_byte(mut d, b)?
+                    if b == '"' {
+                        d.in_string = true
+                    } else if b == '{' || b == '[' {
+                        d.depth = 1u64
+                    }
+                }
+            },
+            .InItem => {
+                if d.in_string {
+                    push_item_byte(mut d, b)?
+                    if d.escaped {
+                        d.escaped = false
+                    } else if b == '\\' {
+                        d.escaped = true
+                    } else if b == '"' {
+                        d.in_string = false
+                        if d.depth == 0u64 {
+                            flush_item(mut d, mut out)?
+                            d.state = .AfterItem
+                        }
+                    }
+                } else if d.depth > 0u64 {
+                    push_item_byte(mut d, b)?
+                    if b == '"' {
+                        d.in_string = true
+                    } else if b == '{' || b == '[' {
+                        d.depth += 1u64
+                    } else if b == '}' || b == ']' {
+                        d.depth -= 1u64
+                        if d.depth == 0u64 {
+                            flush_item(mut d, mut out)?
+                            d.state = .AfterItem
+                        }
+                    }
+                } else {
+                    // Top-level primitive (number, true, false, null) terminates on ws, ',', or ']'
+                    if b == ',' {
+                        flush_item(mut d, mut out)?
+                        d.state = .ExpectItemOrEnd
+                    } else if b == ']' {
+                        flush_item(mut d, mut out)?
+                        d.state = .Done
+                    } else if is_json_ws(b) {
+                        flush_item(mut d, mut out)?
+                        d.state = .AfterItem
+                    } else {
+                        push_item_byte(mut d, b)?
+                    }
+                }
+            },
+            .AfterItem => {
+                if is_json_ws(b) {
+                    continue
+                }
+                if b == ',' {
+                    d.state = .ExpectItemOrEnd
+                } else if b == ']' {
+                    d.state = .Done
+                } else {
+                    fail Error.MalformedJson { message: "expected ',' or ']' after JSON array element" }
+                }
+            },
+            .Done => {
+                if !is_json_ws(b) {
+                    fail Error.MalformedJson { message: "unexpected trailing data after JSON array" }
+                }
+            },
+        }
+    }
+    out
+}
+
+/// Feeds `chunk` and decodes each completed JSON array element into `T`.
+pub fn JsonArrayDecoder.feed_typed<T: std.Json>(mut d: JsonArrayDecoder, chunk: [u8]) -> Vec<T> fails { Error } {
+    let raw_items = d.feed(chunk)?
+    let out: Vec<T> = Vec.with_capacity(raw_items.len())
+    for i in 0..raw_items.len() {
+        let item = std.json.decode<T>(raw_items[i]) catch {
+            e => fail Error.MalformedJson { message: "$e" },
+        }
+        out.push(move item)
+    }
+    out
+}
+
+/// Verifies that the stream ended cleanly after the closing `]`.
+pub fn JsonArrayDecoder.finish(d: JsonArrayDecoder) fails { Error } {
+    if !(d.state is .Done) {
+        fail Error.UnexpectedEof
+    }
+}

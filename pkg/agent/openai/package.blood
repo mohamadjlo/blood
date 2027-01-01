@@ -1,0 +1,11 @@
+/// `agent.openai`: OpenAI-compatible Chat Completions adapter for `pkg/agent` over `http.Call` (`caps: []`).
+Package {
+    name: "agent.openai"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "agent" },
+        Dep { name: "mcp" },
+        Dep { name: "http" },
+    ]
+}

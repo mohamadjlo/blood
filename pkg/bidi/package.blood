@@ -1,0 +1,6 @@
+/// `bidi`: pure-Blood Unicode Bidirectional (UAX #9) layout and Arabic contextual shaping.
+Package {
+    name: "bidi"
+    src: "."
+    caps: []
+}

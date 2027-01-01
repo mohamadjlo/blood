@@ -1,0 +1,86 @@
+/// Tests for `pkg/bidi`: UAX #9 direction detection, level resolution, mirroring, and Arabic shaping.
+namespace bidi
+
+test "detect_direction follows first-strong rule and explicit overrides" {
+    assert detect_direction("Hello world") is .Ltr
+    assert detect_direction("مرحبا بالعالم") is .Rtl
+    assert detect_direction("1234 مرحبا") is .Rtl
+    assert detect_direction("1234 Blood") is .Ltr
+    assert detect_direction("1234 !?()") is .Ltr
+    assert detect_direction("Hello", .Rtl) is .Rtl
+    assert detect_direction("مرحبا", .Ltr) is .Ltr
+    assert is_rtl_text("سلام")
+    assert !is_rtl_text("Blood")
+}
+
+test "mirror_char flips paired brackets in RTL runs" {
+    let .Some(open_p) = std.text.Char.check(0x0028u32) else { assert false; return }
+    let .Some(close_p) = std.text.Char.check(0x0029u32) else { assert false; return }
+    assert mirror_char(open_p) == close_p
+    assert mirror_char(close_p) == open_p
+}
+
+test "shape_arabic produces contextual presentation forms and Lam-Alef ligatures" {
+    // سلام -> س (initial FEB3), ل + ا -> لا (final FEFC), م (isolated FEE1)
+    let shaped = shape_arabic("سلام")
+    let cps: Vec<u32> = []
+    let at: u64 = 0u64
+    while at < shaped.len() {
+        let dec = std.text.decode_char(shaped, at)
+        let cp: u32 = dec.c
+        cps.push(cp)
+        at += dec.len
+    }
+    assert cps.len() == 3u64
+    assert cps[0] == 0xFEB3u32 // س initial
+    assert cps[1] == 0xFEFCu32 // لا final ligature (joined from س)
+    assert cps[2] == 0xFEE1u32 // م isolated (after right-joining ligature)
+}
+
+test "shape_arabic keeps Tashkeel diacritics transparent for joining" {
+    // بَ + ب -> ب initial (FE91), fatha (064E), ب final (FE90)
+    let shaped = shape_arabic("بَب")
+    let cps: Vec<u32> = []
+    let at: u64 = 0u64
+    while at < shaped.len() {
+        let dec = std.text.decode_char(shaped, at)
+        let cp: u32 = dec.c
+        cps.push(cp)
+        at += dec.len
+    }
+    assert cps.len() == 3u64
+    assert cps[0] == 0xFE91u32
+    assert cps[1] == 0x064Eu32
+    assert cps[2] == 0xFE90u32
+}
+
+test "resolve_line keeps digits LTR inside RTL paragraph" {
+    let line = "العدد 2027 م"
+    let layout = resolve_line(line)
+    assert layout.base is .Rtl
+    assert layout.runs.len() == 3u64
+    // In visual left-to-right order: "م" (RTL) | "2027" (LTR) | "العدد" (RTL)
+    assert line[layout.runs[1].start..layout.runs[1].end] == "2027"
+    assert layout.runs[1].direction is .Ltr
+}
+
+test "reorder_visual preserves pure LTR and reverses mixed RTL lines" {
+    assert reorder_visual("Hello Blood 2027") == "Hello Blood 2027"
+    // Mixed RTL: "اب 123 ج" -> visual "ج 123 با"
+    let vis = reorder_visual("اب 123 ج")
+    assert vis.contains("123")
+    assert vis.starts_with("ج")
+    assert vis.ends_with("با")
+}
+
+test "reorder_visual mirrors parentheses inside RTL text" {
+    let vis = reorder_visual("أ(ب)ج")
+    assert vis == "ج(ب)أ"
+}
+
+test "to_visual preserves multi-line boundaries" {
+    let vis = to_visual("مرحبا\nBlood 2027")
+    let lines = vis.lines()
+    assert lines.len() == 2u64
+    assert lines[1] == "Blood 2027"
+}

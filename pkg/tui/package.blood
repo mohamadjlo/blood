@@ -10,6 +10,7 @@ Package {
         Dep { name: "ui.tokens" },
         Dep { name: "ui.doc" },
         Dep { name: "fuzzy" },
+        Dep { name: "bidi" },
     ]
     // No C symbols of its own: enables host/pipe integration tests to wire `pkg/terminal` and `std.os` layers.
     ffi: Ffi {}

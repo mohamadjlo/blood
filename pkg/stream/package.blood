@@ -1,0 +1,7 @@
+/// `stream`: pure-Blood bounded streaming decoders (NDJSON, JSON arrays) and streaming ZIP writer (`caps: []`).
+Package {
+    name: "stream"
+    src: "."
+    caps: []
+    deps: [Dep { name: "zip" }]
+}

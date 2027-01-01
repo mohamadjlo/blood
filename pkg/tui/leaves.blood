@@ -7,6 +7,25 @@ pub fn View.text<Msg>(mut v: View<Msg>, s: str, options: TextOptions = TextOptio
     let _ = view_push_text_node(mut v, off, len, options)
 }
 
+/// Declares a BiDi-reordered and Arabic-shaped text leaf ready for visual LTR terminal display.
+///
+/// Uses `bidi.to_visual(s, base)` so Arabic/Hebrew lines render in visual order with contextual
+/// Presentation Forms-B shaping, Lam-Alef ligatures, bracket mirroring, and LTR digit runs.
+pub fn View.text_bidi<Msg>(
+    mut v: View<Msg>,
+    s: str,
+    options: TextOptions = TextOptions {},
+    base: bidi.BaseDirection = .Auto,
+) {
+    let visual = bidi.to_visual(s, base)
+    v.text(visual, options)
+}
+
+/// Declares a right-to-left BiDi-reordered and Arabic-shaped text leaf.
+pub fn View.text_rtl<Msg>(mut v: View<Msg>, s: str, options: TextOptions = TextOptions {}) {
+    v.text_bidi(s, options, .Rtl)
+}
+
 /// Declares a plain text leaf from `s` immediately followed by `suffix` in one contiguous `Decl.text`
 /// range (preserving warm-frame zero allocation without requiring callers to concatenate).
 pub fn View.text_with_suffix<Msg>(mut v: View<Msg>, s: str, suffix: str, options: TextOptions = TextOptions {}) {

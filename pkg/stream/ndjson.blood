@@ -1,0 +1,126 @@
+/// Bounded incremental NDJSON / line stream decoder and shared streaming error type.
+namespace stream
+
+/// Failures raised by streaming decoders and writers.
+@derive(Eq, Show)
+pub enum Error {
+    LineTooLong { limit: u64 }
+    TooManyItems { limit: u64 }
+    MalformedJson { message: str }
+    InvalidUtf8 { at: u64 }
+    UnexpectedEof
+    ArchiveClosed
+    EntryAlreadyOpen
+    EntryNotOpen
+    InvalidName { len: u64 }
+}
+
+/// Bounds and whitespace options for `NdjsonDecoder`.
+@derive(Copy, Eq, Show)
+pub struct NdjsonOptions {
+    pub max_line_bytes: u64 = 1_048_576u64
+    pub max_records: Option<u64> = .None
+    pub skip_blank: bool = true
+}
+
+/// Incremental NDJSON (Newline-Delimited JSON) decoder over arbitrary byte chunks.
+pub struct NdjsonDecoder {
+    priv options: NdjsonOptions
+    priv buf: std.bytes.Bytes
+    priv records: u64
+    priv finished: bool
+}
+
+/// Creates a new `NdjsonDecoder` with `options`.
+pub fn NdjsonDecoder.new(options: NdjsonOptions = NdjsonOptions {}) -> NdjsonDecoder {
+    NdjsonDecoder {
+        options,
+        buf: std.bytes.Bytes.new(),
+        records: 0u64,
+        finished: false,
+    }
+}
+
+/// Number of non-skipped records emitted so far.
+pub fn NdjsonDecoder.count(d: NdjsonDecoder) -> u64 {
+    d.records
+}
+
+priv fn take_line(mut d: NdjsonDecoder) -> Option<str> fails { Error } {
+    let raw = d.buf.view_of()
+    let end = raw.len()
+    if end > 0u64 && raw[end - 1u64] == '\r' {
+        end -= 1u64
+    }
+    let slice = raw[0u64..end]
+    let text = std.text.from_utf8_slice(slice) catch {
+        std.Malformed { at } => {
+            d.buf.clear()
+            fail Error.InvalidUtf8 { at }
+        },
+    }
+    d.buf.clear()
+    if d.options.skip_blank && text.trim().is_empty() {
+        return .None
+    }
+    if d.options.max_records is .Some(limit) {
+        if d.records >= limit {
+            fail Error.TooManyItems { limit }
+        }
+    }
+    d.records += 1u64
+    .Some(text)
+}
+
+/// Feeds `chunk` into `d`, returning every complete line encountered in this chunk.
+pub fn NdjsonDecoder.feed(mut d: NdjsonDecoder, chunk: [u8]) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for i in 0..chunk.len() {
+        let b = chunk[i]
+        if b == '\n' {
+            if take_line(mut d)? is .Some(line) {
+                out.push(move line)
+            }
+        } else {
+            if d.buf.len() >= d.options.max_line_bytes {
+                fail Error.LineTooLong { limit: d.options.max_line_bytes }
+            }
+            d.buf.push_byte(b)
+        }
+    }
+    out
+}
+
+/// Flushes any trailing unterminated line at EOF.
+pub fn NdjsonDecoder.finish(mut d: NdjsonDecoder) -> Option<str> fails { Error } {
+    if d.finished {
+        return .None
+    }
+    d.finished = true
+    if d.buf.is_empty() {
+        return .None
+    }
+    take_line(mut d)?
+}
+
+/// Feeds `chunk` and decodes each completed JSON line into `T`.
+pub fn NdjsonDecoder.feed_typed<T: std.Json>(mut d: NdjsonDecoder, chunk: [u8]) -> Vec<T> fails { Error } {
+    let lines = d.feed(chunk)?
+    let out: Vec<T> = Vec.with_capacity(lines.len())
+    for i in 0..lines.len() {
+        let item = std.json.decode<T>(lines[i]) catch {
+            e => fail Error.MalformedJson { message: "$e" },
+        }
+        out.push(move item)
+    }
+    out
+}
+
+/// Flushes and decodes any trailing JSON line at EOF into `T`.
+pub fn NdjsonDecoder.finish_typed<T: std.Json>(mut d: NdjsonDecoder) -> Option<T> fails { Error } {
+    let .Some(line) = d.finish()? else { return .None }
+    let item = std.json.decode<T>(line) catch {
+        e => fail Error.MalformedJson { message: "$e" },
+    }
+    .Some(item)
+}

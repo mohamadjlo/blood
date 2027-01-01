@@ -1,0 +1,351 @@
+/// UAX #9 BiDi level resolution, run reordering, and visual layout pipeline.
+namespace bidi
+
+/// A contiguous byte range within a single line sharing one resolved BiDi embedding level.
+@derive(Copy, Eq, Show)
+pub struct Run {
+    pub start: u64
+    pub end: u64
+    pub level: u8
+    pub direction: Direction
+}
+
+/// Resolved visual runs for a single line (ordered left-to-right for display).
+@derive(Eq, Show)
+pub struct LayoutLine {
+    pub base: Direction
+    pub runs: Vec<Run>
+}
+
+@derive(Copy, Eq)
+priv struct CharEntry {
+    start: u64
+    end: u64
+    ch: std.text.Char
+    orig: Class
+    resolved: Class
+    level: u8
+}
+
+priv fn is_strong(c: Class) -> bool {
+    c is .L || c is .R || c is .Al
+}
+
+priv fn strong_for_neutral(c: Class) -> Option<Class> {
+    match c {
+        .L => .Some(.L),
+        .R | .Al | .En | .An => .Some(.R),
+        .Es | .Et | .Cs | .Nsm | .Ws | .On | .B => .None,
+    }
+}
+
+priv fn reverse_runs(mut runs: Vec<Run>, lo: u64, hi: u64) {
+    let l = lo
+    let r = hi
+    while l < r {
+        let tmp = runs[l]
+        runs[l] = runs[r]
+        runs[r] = tmp
+        l += 1u64
+        r -= 1u64
+    }
+}
+
+/// Resolves BiDi embedding levels for a single line and returns runs in visual left-to-right order.
+pub fn resolve_line(line: str, base: BaseDirection = .Auto) -> LayoutLine {
+    let dir = detect_direction(line, base)
+    let base_level: u8 = if dir is .Rtl { 1u8 } else { 0u8 }
+    let base_strong: Class = if dir is .Rtl { .R } else { .L }
+
+    let entries: Vec<CharEntry> = []
+    let at: u64 = 0u64
+    let n = line.len()
+    while at < n {
+        let dec = std.text.decode_char(line, at)
+        let cls = classify(dec.c)
+        let next = at + dec.len
+        entries.push(CharEntry {
+            start: at,
+            end: next,
+            ch: dec.c,
+            orig: cls,
+            resolved: cls,
+            level: base_level,
+        })
+        at = next
+    }
+    let len = entries.len()
+    if len == 0u64 {
+        return LayoutLine { base: dir, runs: [] }
+    }
+
+    // W1: Nonspacing marks inherit the class of the preceding character (or base direction at start).
+    for i in 0..len {
+        if entries[i].resolved is .Nsm {
+            entries[i].resolved = if i == 0u64 { base_strong } else { entries[i - 1u64].resolved }
+        }
+    }
+
+    // W2: European numbers following an Arabic Letter become Arabic-Indic numbers.
+    let last_strong = base_strong
+    for i in 0..len {
+        let c = entries[i].resolved
+        if is_strong(c) {
+            last_strong = c
+        } else if c is .En && last_strong is .Al {
+            entries[i].resolved = .An
+        }
+    }
+
+    // W3: Change AL to R.
+    for i in 0..len {
+        if entries[i].resolved is .Al {
+            entries[i].resolved = .R
+        }
+    }
+
+    // W4: Single ES between EN becomes EN; single CS between EN/AN becomes that number type.
+    for i in 1..len {
+        if i + 1u64 >= len { break }
+        let prev = entries[i - 1u64].resolved
+        let cur = entries[i].resolved
+        let next = entries[i + 1u64].resolved
+        if cur is .Es && prev is .En && next is .En {
+            entries[i].resolved = .En
+        } else if cur is .Cs {
+            if prev is .En && next is .En {
+                entries[i].resolved = .En
+            } else if prev is .An && next is .An {
+                entries[i].resolved = .An
+            }
+        }
+    }
+
+    // W5: Sequences of ET adjacent to EN become EN.
+    for i in 0..len {
+        if entries[i].resolved is .Et {
+            let start = i
+            let end = i
+            while end + 1u64 < len && entries[end + 1u64].resolved is .Et {
+                end += 1u64
+            }
+            let touches_en = (start > 0u64 && entries[start - 1u64].resolved is .En)
+                || (end + 1u64 < len && entries[end + 1u64].resolved is .En)
+            if touches_en {
+                for j in start..=end {
+                    entries[j].resolved = .En
+                }
+            }
+        }
+    }
+
+    // W6: Remaining ES, ET, CS become ON.
+    for i in 0..len {
+        match entries[i].resolved {
+            .Es | .Et | .Cs => entries[i].resolved = .On,
+            .L | .R | .Al | .En | .An | .Nsm | .Ws | .On | .B => {},
+        }
+    }
+
+    // W7: EN becomes L when the preceding strong type is L.
+    let strong_w7 = base_strong
+    for i in 0..len {
+        let c = entries[i].resolved
+        if c is .L || c is .R {
+            strong_w7 = c
+        } else if c is .En && strong_w7 is .L {
+            entries[i].resolved = .L
+        }
+    }
+
+    // N1 & N2: Resolve neutral sequences (WS, ON, B).
+    let i: u64 = 0u64
+    while i < len {
+        if strong_for_neutral(entries[i].resolved) is .None {
+            let start = i
+            let end = i
+            while end + 1u64 < len && strong_for_neutral(entries[end + 1u64].resolved) is .None {
+                end += 1u64
+            }
+            let before = if start > 0u64 {
+                strong_for_neutral(entries[start - 1u64].resolved) ?? base_strong
+            } else {
+                base_strong
+            }
+            let after = if end + 1u64 < len {
+                strong_for_neutral(entries[end + 1u64].resolved) ?? base_strong
+            } else {
+                base_strong
+            }
+            let fill = if before == after { before } else { base_strong }
+            for j in start..=end {
+                entries[j].resolved = fill
+            }
+            i = end + 1u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    // I1 & I2: Implicit embedding levels.
+    for k in 0..len {
+        let c = entries[k].resolved
+        if base_level == 0u8 {
+            entries[k].level = match c {
+                .R => 1u8,
+                .En | .An => 2u8,
+                _ => 0u8,
+            }
+        } else {
+            entries[k].level = match c {
+                .L | .En | .An => 2u8,
+                _ => 1u8,
+            }
+        }
+    }
+
+    // L1: Reset trailing whitespace to paragraph base level.
+    let tail = len
+    while tail > 0u64 {
+        let idx = tail - 1u64
+        if entries[idx].orig is .Ws || entries[idx].orig is .B {
+            entries[idx].level = base_level
+            tail = idx
+        } else {
+            break
+        }
+    }
+
+    // Coalesce contiguous runs of equal embedding level.
+    let runs: Vec<Run> = []
+    let r_start = 0u64
+    while r_start < len {
+        let lvl = entries[r_start].level
+        let r_end = r_start + 1u64
+        while r_end < len && entries[r_end].level == lvl {
+            r_end += 1u64
+        }
+        let r_dir = if lvl % 2u8 == 1u8 { Direction.Rtl } else { Direction.Ltr }
+        runs.push(Run {
+            start: entries[r_start].start,
+            end: entries[r_end - 1u64].end,
+            level: lvl,
+            direction: r_dir,
+        })
+        r_start = r_end
+    }
+
+    // L2: Reverse contiguous sequences of runs at or above each level from max down to lowest odd.
+    let max_lvl: u8 = 0u8
+    let min_odd: u8 = 255u8
+    for r in 0..runs.len() {
+        let lvl = runs[r].level
+        if lvl > max_lvl { max_lvl = lvl }
+        if lvl % 2u8 == 1u8 && lvl < min_odd { min_odd = lvl }
+    }
+    if min_odd <= max_lvl {
+        let cur_lvl = max_lvl
+        while cur_lvl >= min_odd {
+            let idx: u64 = 0u64
+            while idx < runs.len() {
+                if runs[idx].level >= cur_lvl {
+                    let end = idx
+                    while end + 1u64 < runs.len() && runs[end + 1u64].level >= cur_lvl {
+                        end += 1u64
+                    }
+                    if end > idx {
+                        reverse_runs(mut runs, idx, end)
+                    }
+                    idx = end + 1u64
+                } else {
+                    idx += 1u64
+                }
+            }
+            if cur_lvl == 0u8 { break }
+            cur_lvl -= 1u8
+        }
+    }
+
+    LayoutLine { base: dir, runs }
+}
+
+/// Emits an RTL slice reversed by grapheme-like base+combining clusters, mirroring brackets.
+priv fn push_rtl_run(mut out: str, slice: str) {
+    // Group each base character with any following NSM combining marks so Tashkeel stays attached.
+    let clusters: Vec<(u64, u64)> = []
+    let at: u64 = 0u64
+    let n = slice.len()
+    while at < n {
+        let dec = std.text.decode_char(slice, at)
+        let c_start = at
+        let c_end = at + dec.len
+        while c_end < n {
+            let next_dec = std.text.decode_char(slice, c_end)
+            if classify(next_dec.c) is .Nsm {
+                c_end += next_dec.len
+            } else {
+                break
+            }
+        }
+        clusters.push((c_start, c_end))
+        at = c_end
+    }
+    let idx = clusters.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let (c_start, c_end) = clusters[idx]
+        let dec = std.text.decode_char(slice, c_start)
+        let mirrored = mirror_char(dec.c)
+        std.text.push_char(mut out, mirrored)
+        let mark_start = c_start + dec.len
+        if mark_start < c_end {
+            out.push(slice[mark_start..c_end])
+        }
+    }
+}
+
+priv fn reorder_single_line(line: str, base: BaseDirection) -> str {
+    let layout = resolve_line(line, base)
+    let out: str = ""
+    std.text.reserve(mut out, line.len())
+    for i in 0..layout.runs.len() {
+        let run = layout.runs[i]
+        let slice = line[run.start..run.end]
+        if run.direction is .Rtl {
+            push_rtl_run(mut out, slice)
+        } else {
+            out.push(slice)
+        }
+    }
+    out
+}
+
+/// Reorders multi-line logical `text` into visual left-to-right display order.
+pub fn reorder_visual(text: str, base: BaseDirection = .Auto) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let out: str = ""
+    std.text.reserve(mut out, text.len())
+    let start: u64 = 0u64
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        if text.byte(i) == '\n' {
+            out.push(reorder_single_line(text[start..i], base))
+            out.push("\n")
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        out.push(reorder_single_line(text[start..n], base))
+    }
+    out
+}
+
+/// Shapes Arabic letters contextually and reorders `text` into visual left-to-right display order.
+pub fn to_visual(text: str, base: BaseDirection = .Auto) -> str {
+    let shaped = shape_arabic(text)
+    reorder_visual(shaped, base)
+}

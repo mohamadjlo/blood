@@ -1,0 +1,115 @@
+/// Tests for `agent.openai`: request encoding, response decoding, error handling, and `agent.run` integration.
+namespace agent.openai
+
+priv fn read_tool() -> mcp.Tool {
+    mcp.Tool.new("get_weather", "Returns weather for a city", mcp.Schema.empty_object())
+}
+
+test "encode_request serializes messages, tool schemas, and max_tokens" {
+    let cfg = Config {
+        endpoint: "http://local/v1/chat/completions",
+        model: "gpt-4o-mini",
+        api_key: "sk-test",
+        max_tokens: .Some(256u64),
+    }
+    let req = agent.Request {
+        messages: [
+            agent.Message.system("You are helpful."),
+            agent.Message.user("Weather in Amman?"),
+            agent.Message.assistant_calls(
+                "",
+                [agent.ToolCall { id: "call_1", name: "get_weather", arguments_json: "{\"city\":\"Amman\"}" }],
+            ),
+            agent.Message.tool_result("call_1", "22C sunny"),
+        ],
+        tools: [read_tool()],
+        step: 2u64,
+    }
+    let json = encode_request(cfg, req)?
+    let parsed = std.json.Value.parse(json)?
+    assert parsed.get_view("model") is .Some(m) && m.as_str() == .Some("gpt-4o-mini")
+    assert parsed.get_view("max_tokens") is .Some(mt) && mt.as_u64() == .Some(256u64)
+    assert parsed.get_view("messages") is .Some(msgs) && msgs.len() == 4u64
+    assert parsed.get_view("tools") is .Some(tools) && tools.len() == 1u64
+}
+
+test "decode_response parses assistant text, tool calls, and token usage" {
+    let tool_body = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_9\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Cairo\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":31,\"completion_tokens\":14}}"
+    let r1 = decode_response(tool_body)?
+    assert r1.stop_reason is .ToolUse
+    assert r1.tool_calls.len() == 1u64
+    assert r1.tool_calls[0].id == "call_9"
+    assert r1.tool_calls[0].name == "get_weather"
+    assert r1.usage.input_tokens == 31u64
+    assert r1.usage.output_tokens == 14u64
+
+    let text_body = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"It is 25C in Cairo.\"}}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":9}}"
+    let r2 = decode_response(text_body)?
+    assert r2.stop_reason is .EndTurn
+    assert r2.text == "It is 25C in Cairo."
+    assert r2.usage.total() == 59u64
+}
+
+test "decode_response surfaces provider error objects" {
+    let err_body = """
+        {"error":{"message":"invalid api key","type":"auth_error"}}
+        """
+    let res = try decode_response(err_body)
+    assert res is .Err(agent.Error.ModelFailed { message: "invalid api key" })
+}
+
+priv layer http.App.MockOpenAI: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/v1/chat/completions", 0u32)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let body = std.text.from_utf8_lossy(req.body_bytes())
+        if body.contains("\"role\":\"tool\"") {
+            http.Response {
+                status: 200u16,
+                content_type: "application/json",
+                headers: "",
+                body: http.Body.Text("{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"Amman is 22C and sunny.\"}}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":10}}"),
+            }
+        } else {
+            http.Response {
+                status: 200u16,
+                content_type: "application/json",
+                headers: "",
+                body: http.Body.Text("{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Amman\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":8}}"),
+            }
+        }
+    }
+}
+
+priv layer agent.Model.LoopbackOpenAI: agent.Model needs { http.Call } {
+    fn complete(request: agent.Request) -> agent.Response fails { agent.Error } {
+        let cfg = Config {
+            endpoint: "http://local/v1/chat/completions",
+            model: "mock-model",
+            api_key: "sk-local",
+        }
+        complete(cfg, request)?
+    }
+}
+
+priv layer agent.ToolExecutor.Weather: agent.ToolExecutor {
+    fn execute(call: agent.ToolCall) -> mcp.Tool.Result {
+        if call.name == "get_weather" {
+            mcp.Tool.Result.text("22C and sunny")
+        } else {
+            mcp.Tool.Result.error("unknown tool")
+        }
+    }
+}
+
+test "agent.openai runs a full two-turn tool loop over http.Call.Loopback" {
+    provide { http.App.MockOpenAI, http.Call.Loopback, agent.Model.LoopbackOpenAI, agent.ToolExecutor.Weather } {
+        let cfg = agent.Config { tools: [read_tool()] }
+        let out = agent.run(cfg, "How is the weather in Amman?")?
+        assert out.final_text == "Amman is 22C and sunny."
+        assert out.steps == 2u64
+        assert out.tool_calls_executed == 1u64
+        assert out.usage.total() == 78u64
+    }
+}

@@ -1,0 +1,164 @@
+/// Core message, tool-call, budget, policy, and error types for `pkg/agent`.
+namespace agent
+
+/// Role of a message in an agent conversation.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Role {
+    System
+    User
+    Assistant
+    Tool
+}
+
+/// Token consumption counters reported by a `Model`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Usage {
+    pub input_tokens: u64 = 0u64
+    pub output_tokens: u64 = 0u64
+}
+
+/// Returns the combined input and output token count.
+pub fn Usage.total(u: Usage) -> u64 {
+    u.input_tokens + u.output_tokens
+}
+
+/// Adds `other` token counts into `u`.
+pub fn Usage.add(mut u: Usage, other: Usage) {
+    u.input_tokens += other.input_tokens
+    u.output_tokens += other.output_tokens
+}
+
+/// One tool invocation requested by a `Model`.
+@derive(Eq, Show, std.Json)
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub arguments_json: str = "{}"
+}
+
+/// One conversation message passed to or produced by a `Model`.
+@derive(Eq, Show)
+pub struct Message {
+    pub role: Role
+    pub text: str = ""
+    pub tool_calls: Vec<ToolCall> = []
+    pub tool_call_id: Option<str> = .None
+    pub is_error: bool = false
+}
+
+/// Creates a system instruction message.
+pub fn Message.system(move text: str) -> Message {
+    Message { role: .System, text }
+}
+
+/// Creates a user prompt message.
+pub fn Message.user(move text: str) -> Message {
+    Message { role: .User, text }
+}
+
+/// Creates a plain assistant text message.
+pub fn Message.assistant(move text: str) -> Message {
+    Message { role: .Assistant, text }
+}
+
+/// Creates an assistant message requesting one or more tool calls.
+pub fn Message.assistant_calls(move text: str, move calls: Vec<ToolCall>) -> Message {
+    Message { role: .Assistant, text, tool_calls: calls }
+}
+
+/// Creates a tool result message correlated with `call_id`.
+pub fn Message.tool_result(move call_id: str, move text: str, is_error: bool = false) -> Message {
+    Message { role: .Tool, text, tool_call_id: .Some(call_id), is_error }
+}
+
+/// Input to one `Model.complete` turn.
+@derive(Eq, Show)
+pub struct Request {
+    pub messages: Vec<Message>
+    pub tools: Vec<mcp.Tool>
+    pub step: u64
+}
+
+/// Why a model turn stopped generating.
+@derive(Copy, Eq, Show, std.Json)
+pub enum StopReason {
+    EndTurn
+    ToolUse
+    MaxTokens
+}
+
+/// Output of one `Model.complete` turn.
+@derive(Eq, Show)
+pub struct Response {
+    pub text: str = ""
+    pub tool_calls: Vec<ToolCall> = []
+    pub usage: Usage = Usage {}
+    pub stop_reason: StopReason = .EndTurn
+}
+
+/// Failures raised by the agent runtime.
+@derive(Eq, Show)
+pub enum Error {
+    ModelFailed { message: str }
+    StepBudgetExceeded { max_steps: u64 }
+    ToolBudgetExceeded { max_tool_calls: u64 }
+    TokenBudgetExceeded { used: u64, limit: u64 }
+}
+
+/// Result of evaluating a `Policy` against a requested tool call.
+@derive(Eq, Show)
+pub enum PolicyDecision {
+    Allow
+    Deny { reason: str }
+}
+
+/// Safety and resource-budget policy enforced by `run`.
+@derive(Eq, Show)
+pub struct Policy {
+    pub max_steps: u64 = 8u64
+    pub max_tool_calls: u64 = 16u64
+    pub max_tokens: Option<u64> = .None
+    /// When `false`, tools annotated with `destructive_hint: .Some(true)` are denied.
+    pub allow_destructive: bool = false
+    /// When non-empty, only tools whose names appear in this list may be called.
+    pub allowed_tools: Vec<str> = []
+    /// Tools whose names appear in this list are always denied.
+    pub denied_tools: Vec<str> = []
+}
+
+priv fn list_contains(items: [str], needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates whether `tool_name` is permitted under `policy` and the declared `tools` catalog.
+pub fn Policy.check_tool(policy: Policy, tool_name: str, tools: [mcp.Tool]) -> PolicyDecision {
+    let found: Option<u64> = .None
+    for i in 0..tools.len() {
+        if tools[i].name == tool_name {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else {
+        return .Deny { reason: "tool '$tool_name' is not declared in the catalog" }
+    }
+    if list_contains(policy.denied_tools.view_of(), tool_name) {
+        return .Deny { reason: "tool '$tool_name' is explicitly denied by policy" }
+    }
+    if !policy.allowed_tools.is_empty() && !list_contains(policy.allowed_tools.view_of(), tool_name) {
+        return .Deny { reason: "tool '$tool_name' is not in the policy allowlist" }
+    }
+    if !policy.allow_destructive {
+        if tools[idx].annotations is .Some(ann) {
+            if ann.destructive_hint is .Some(true) {
+                return .Deny { reason: "destructive tool '$tool_name' requires allow_destructive: true" }
+            }
+        }
+    }
+    .Allow
+}

@@ -1,0 +1,430 @@
+/// Core environment and workspace diagnostics for `bdoctor`.
+namespace bdoctor
+
+/// Severity outcome of a single preflight check.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Status {
+    Pass
+    Warn
+    Fail
+}
+
+/// Parsed C compiler flavor and major version from `--version` output.
+@derive(Copy, Eq, Show)
+pub enum CompilerKind {
+    AppleClang
+    Clang
+    Unknown
+}
+
+/// Result of parsing a compiler `--version` banner.
+@derive(Copy, Eq, Show)
+pub struct CompilerVersion {
+    pub kind: CompilerKind
+    pub major: u64
+    pub minor: u64
+}
+
+/// One diagnostic check result in a doctor report.
+@derive(Eq, Show, std.Json)
+pub struct CheckResult {
+    pub name: str
+    pub status: Status
+    pub summary: str
+    pub hint: str = ""
+}
+
+/// Aggregated environment and workspace diagnostics report.
+@derive(Eq, Show, std.Json)
+pub struct Report {
+    pub ok: bool
+    pub pass_count: u64
+    pub warn_count: u64
+    pub fail_count: u64
+    pub checks: Vec<CheckResult>
+}
+
+/// Configuration for running preflight checks.
+@derive(Eq, Show)
+pub struct Config {
+    pub dir: str = "."
+    pub require_wasm: bool = false
+    pub strict: bool = false
+    pub json: bool = false
+}
+
+/// Outcome of running an external tool probe.
+@derive(Eq, Show)
+pub enum ProbeOutput {
+    Ok { stdout: str, stderr: str }
+    Missing { detail: str }
+    Failed { code: i32, stderr: str }
+}
+
+/// Effect service for probing external CLI tools, swappable in tests.
+pub service Probe {
+    fn run(program: str, args: Vec<str>) -> ProbeOutput
+}
+
+/// Live `Probe` backed by `std.sys.Process`.
+pub layer Probe.Live: Probe needs { std.sys.Process } {
+    fn run(program: str, args: Vec<str>) -> ProbeOutput {
+        let cmd = std.sys.Command {
+            program: program.clone(),
+            args: args.clone(),
+            cwd: "",
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 5_000_000_000u64,
+        }
+        try {
+            let out = std.sys.Process.run(cmd)?
+            ProbeOutput.Ok { stdout: out.stdout, stderr: out.stderr }
+        } catch {
+            std.sys.Nonzero { output, .. } => {
+                let code = match output.status {
+                    .Code(c) => c.to_i32(),
+                    .Signal(s) => -(s.to_i32()),
+                    .Unknown => -1i32,
+                }
+                ProbeOutput.Failed { code, stderr: output.stderr }
+            },
+            std.sys.IoError { kind, .. } => ProbeOutput.Missing { detail: "$kind" },
+        }
+    }
+}
+
+/// Minimum required LLVM Clang major version.
+pub const MIN_CLANG_MAJOR: u64 = 16u64
+/// Minimum required Apple Clang major version.
+pub const MIN_APPLE_CLANG_MAJOR: u64 = 17u64
+
+/// Extracts the first non-empty line from `text`, trimmed.
+pub fn first_line(text: str) -> str {
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if !t.is_empty() {
+            return t.clone()
+        }
+    }
+    ""
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Parses `MAJOR.MINOR` starting at `start` in `text`, returning `(major, minor)`.
+priv fn parse_semver_prefix(text: str, start: u64) -> Option<(u64, u64)> {
+    let n = text.len()
+    let i = start
+    if i >= n || !is_digit(text.byte(i)) {
+        return .None
+    }
+    let maj_start = i
+    while i < n && is_digit(text.byte(i)) {
+        i += 1u64
+    }
+    let maj_res: Option<u64> = try std.num.parse_u64(text[maj_start..i])
+    let .Some(major) = maj_res else { return .None }
+    if i >= n || text.byte(i) != '.' {
+        return .Some((major, 0u64))
+    }
+    i += 1u64
+    let min_start = i
+    while i < n && is_digit(text.byte(i)) {
+        i += 1u64
+    }
+    if min_start == i {
+        return .Some((major, 0u64))
+    }
+    let min_res: Option<u64> = try std.num.parse_u64(text[min_start..i])
+    let .Some(minor) = min_res else { return .None }
+    .Some((major, minor))
+}
+
+/// Parses a `clang --version` banner into `CompilerVersion`.
+pub fn parse_clang_version(banner: str) -> Option<CompilerVersion> {
+    let line = first_line(banner)
+    if line.is_empty() {
+        return .None
+    }
+    let is_apple = line.contains("Apple clang") || line.contains("Apple LLVM")
+    let is_clang = is_apple || line.contains("clang version") || line.contains("Clang")
+    let kind = if is_apple {
+        CompilerKind.AppleClang
+    } else if is_clang {
+        CompilerKind.Clang
+    } else {
+        CompilerKind.Unknown
+    }
+    let needle = "version "
+    let idx_opt: Option<u64> = try line.find(needle)
+    let .Some(idx) = idx_opt else { return .None }
+    let ver_start = idx + needle.len()
+    let .Some((major, minor)) = parse_semver_prefix(line, ver_start) else { return .None }
+    .Some(CompilerVersion { kind, major, minor })
+}
+
+priv fn check_blood_toolchain() -> CheckResult needs { Probe } {
+    let out = Probe.run("blood", ["--version"])
+    match out {
+        .Ok { stdout, stderr } => {
+            let line = first_line(stdout)
+            let summary = if line.is_empty() { first_line(stderr) } else { line }
+            if summary.is_empty() {
+                CheckResult {
+                    name: "blood",
+                    status: .Warn,
+                    summary: "blood ran but returned empty version output",
+                    hint: "Reinstall with `curl -fsSL https://blood-lang.org/install.sh | sh`",
+                }
+            } else {
+                CheckResult { name: "blood", status: .Pass, summary }
+            }
+        },
+        .Missing { detail } => CheckResult {
+            name: "blood",
+            status: .Fail,
+            summary: "blood not found on PATH ($detail)",
+            hint: "Add `$$HOME/.blood/bin` to PATH or run the installer",
+        },
+        .Failed { code, stderr } => CheckResult {
+            name: "blood",
+            status: .Fail,
+            summary: "blood --version exited with code $code: ${first_line(stderr)}",
+            hint: "Check your Blood toolchain installation",
+        },
+    }
+}
+
+priv fn check_c_compiler() -> CheckResult needs { Probe, std.sys.Env } {
+    let cc = std.sys.Env.var("BLOOD_CC") ?? "clang"
+    let out = Probe.run(cc, ["--version"])
+    match out {
+        .Ok { stdout, stderr } => {
+            let banner = if stdout.is_empty() { stderr } else { stdout }
+            let line = first_line(banner)
+            if parse_clang_version(banner) is .Some(v) {
+                match v.kind {
+                    .AppleClang => {
+                        if v.major >= MIN_APPLE_CLANG_MAJOR {
+                            CheckResult { name: "clang", status: .Pass, summary: "$cc ($line)" }
+                        } else {
+                            CheckResult {
+                                name: "clang",
+                                status: .Fail,
+                                summary: "$cc is Apple Clang ${v.major}.${v.minor} (need >= $MIN_APPLE_CLANG_MAJOR)",
+                                hint: "Update Xcode Command Line Tools (`xcode-select --install`)",
+                            }
+                        }
+                    },
+                    .Clang => {
+                        if v.major >= MIN_CLANG_MAJOR {
+                            CheckResult { name: "clang", status: .Pass, summary: "$cc ($line)" }
+                        } else {
+                            CheckResult {
+                                name: "clang",
+                                status: .Fail,
+                                summary: "$cc is Clang ${v.major}.${v.minor} (need >= $MIN_CLANG_MAJOR)",
+                                hint: "Install Clang $MIN_CLANG_MAJOR+ or point BLOOD_CC to a newer clang",
+                            }
+                        }
+                    },
+                    .Unknown => CheckResult {
+                        name: "clang",
+                        status: .Warn,
+                        summary: "$cc reported non-Clang compiler ($line)",
+                        hint: "Blood recommends Clang $MIN_CLANG_MAJOR+ (set BLOOD_CC=clang)",
+                    },
+                }
+            } else {
+                CheckResult {
+                    name: "clang",
+                    status: .Warn,
+                    summary: "could not parse version from `$cc --version`: $line",
+                    hint: "Ensure BLOOD_CC points to Clang $MIN_CLANG_MAJOR+",
+                }
+            }
+        },
+        .Missing { detail } => CheckResult {
+            name: "clang",
+            status: .Fail,
+            summary: "$cc not found ($detail)",
+            hint: "Install Clang $MIN_CLANG_MAJOR+ (or Xcode Command Line Tools on macOS)",
+        },
+        .Failed { code, stderr } => CheckResult {
+            name: "clang",
+            status: .Fail,
+            summary: "$cc --version failed (exit $code): ${first_line(stderr)}",
+            hint: "Verify your C/LLVM toolchain installation",
+        },
+    }
+}
+
+priv fn check_wasm_ld(required: bool) -> CheckResult needs { Probe } {
+    let out = Probe.run("wasm-ld", ["--version"])
+    match out {
+        .Ok { stdout, .. } => CheckResult {
+            name: "wasm-ld",
+            status: .Pass,
+            summary: first_line(stdout),
+        },
+        .Missing { detail } => {
+            let status = if required { Status.Fail } else { Status.Warn }
+            CheckResult {
+                name: "wasm-ld",
+                status,
+                summary: "wasm-ld not found ($detail)",
+                hint: "Install LLVM `lld` (`brew install lld` or `apt install lld`) for WebAssembly targets",
+            }
+        },
+        .Failed { code, stderr } => {
+            let status = if required { Status.Fail } else { Status.Warn }
+            CheckResult {
+                name: "wasm-ld",
+                status,
+                summary: "wasm-ld --version failed (exit $code): ${first_line(stderr)}",
+                hint: "Check your LLVM lld installation",
+            }
+        },
+    }
+}
+
+priv fn check_git() -> CheckResult needs { Probe } {
+    let out = Probe.run("git", ["--version"])
+    match out {
+        .Ok { stdout, .. } => CheckResult {
+            name: "git",
+            status: .Pass,
+            summary: first_line(stdout),
+        },
+        .Missing { detail } => CheckResult {
+            name: "git",
+            status: .Warn,
+            summary: "git not found ($detail)",
+            hint: "Install git to fetch remote Blood packages and manage repositories",
+        },
+        .Failed { code, stderr } => CheckResult {
+            name: "git",
+            status: .Warn,
+            summary: "git --version failed (exit $code): ${first_line(stderr)}",
+            hint: "Verify your git installation",
+        },
+    }
+}
+
+priv fn check_workspace(dir: str) -> CheckResult needs { std.sys.Fs } {
+    let ws_path = std.path.join(dir, "workspace.blood")
+    let pkg_path = std.path.join(dir, "package.blood")
+    let has_ws = std.sys.Fs.exists(ws_path) ?? false
+    let has_pkg = std.sys.Fs.exists(pkg_path) ?? false
+    if has_ws {
+        let content_opt: Option<str> = try std.sys.Fs.read_text(ws_path)
+        if content_opt is .Some(text) {
+            if text.contains("Workspace") {
+                return CheckResult {
+                    name: "workspace",
+                    status: .Pass,
+                    summary: "valid workspace manifest at $ws_path",
+                }
+            }
+            return CheckResult {
+                name: "workspace",
+                status: .Fail,
+                summary: "$ws_path does not contain a Workspace block",
+                hint: "Add `Workspace { members: [...] }` to workspace.blood",
+            }
+        }
+        return CheckResult {
+            name: "workspace",
+            status: .Fail,
+            summary: "could not read $ws_path",
+            hint: "Check file permissions and UTF-8 encoding",
+        }
+    }
+    if has_pkg {
+        let content_opt: Option<str> = try std.sys.Fs.read_text(pkg_path)
+        if content_opt is .Some(text) {
+            if text.contains("Package") {
+                return CheckResult {
+                    name: "workspace",
+                    status: .Pass,
+                    summary: "valid package manifest at $pkg_path",
+                }
+            }
+            return CheckResult {
+                name: "workspace",
+                status: .Fail,
+                summary: "$pkg_path does not contain a Package block",
+                hint: "Add `Package { name: \"...\", src: \".\" }` to package.blood",
+            }
+        }
+        return CheckResult {
+            name: "workspace",
+            status: .Fail,
+            summary: "could not read $pkg_path",
+            hint: "Check file permissions and UTF-8 encoding",
+        }
+    }
+    CheckResult {
+        name: "workspace",
+        status: .Warn,
+        summary: "no workspace.blood or package.blood found in $dir",
+        hint: "Run `blood new <name>` to initialize a new Blood project",
+    }
+}
+
+/// Aggregates `checks` into a `Report`, honoring `strict` mode.
+pub fn build_report(move checks: Vec<CheckResult>, strict: bool) -> Report {
+    let pass_count: u64 = 0u64
+    let warn_count: u64 = 0u64
+    let fail_count: u64 = 0u64
+    for i in 0..checks.len() {
+        match checks[i].status {
+            .Pass => pass_count += 1u64,
+            .Warn => warn_count += 1u64,
+            .Fail => fail_count += 1u64,
+        }
+    }
+    let ok = fail_count == 0u64 && (!strict || warn_count == 0u64)
+    Report { ok, pass_count, warn_count, fail_count, checks }
+}
+
+/// Runs all environment and workspace preflight checks.
+pub fn diagnose(config: Config) -> Report needs { Probe, std.sys.Fs, std.sys.Env } {
+    let checks: Vec<CheckResult> = []
+    checks.push(check_blood_toolchain())
+    checks.push(check_c_compiler())
+    checks.push(check_wasm_ld(config.require_wasm))
+    checks.push(check_git())
+    checks.push(check_workspace(config.dir))
+    build_report(move checks, config.strict)
+}
+
+/// Formats `report` as a human-readable diagnostic summary.
+pub fn render_text(report: Report) -> str {
+    let out: str = "Blood Doctor Report\n"
+    out.push("===================\n")
+    for i in 0..report.checks.len() {
+        let c = report.checks[i]
+        let tag = match c.status {
+            .Pass => "[PASS]",
+            .Warn => "[WARN]",
+            .Fail => "[FAIL]",
+        }
+        out.push("$tag ${c.name}: ${c.summary}\n")
+        if !c.hint.is_empty() {
+            out.push("       hint: ${c.hint}\n")
+        }
+    }
+    out.push("\nSummary: ${report.pass_count} passed, ${report.warn_count} warnings, ${report.fail_count} failed\n")
+    out
+}
+
+/// Formats `report` as pretty JSON.
+pub fn render_json(report: Report) -> str {
+    let raw = std.json.encode(report)
+    std.json.format_pretty(raw) ?? raw
+}

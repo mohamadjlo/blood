@@ -1,0 +1,200 @@
+/// Arabic contextual letter shaping and Lam-Alef ligatures (Unicode Presentation Forms-B).
+namespace bidi
+
+/// Unicode Arabic joining category of a scalar.
+@derive(Copy, Eq, Show)
+pub enum JoiningType {
+    NonJoining
+    RightJoining
+    DualJoining
+    Transparent
+}
+
+/// Contextual glyph forms of an Arabic letter (`0` means form does not exist).
+@derive(Copy, Eq)
+priv struct Forms {
+    iso: u32
+    fin: u32
+    ini: u32
+    med: u32
+}
+
+priv fn forms_for(cp: u32) -> Option<Forms> {
+    match cp {
+        0x0621u32 => .Some(Forms { iso: 0xFE80u32, fin: 0u32, ini: 0u32, med: 0u32 }), // ء
+        0x0622u32 => .Some(Forms { iso: 0xFE81u32, fin: 0xFE82u32, ini: 0u32, med: 0u32 }), // آ
+        0x0623u32 => .Some(Forms { iso: 0xFE83u32, fin: 0xFE84u32, ini: 0u32, med: 0u32 }), // أ
+        0x0624u32 => .Some(Forms { iso: 0xFE85u32, fin: 0xFE86u32, ini: 0u32, med: 0u32 }), // ؤ
+        0x0625u32 => .Some(Forms { iso: 0xFE87u32, fin: 0xFE88u32, ini: 0u32, med: 0u32 }), // إ
+        0x0626u32 => .Some(Forms { iso: 0xFE89u32, fin: 0xFE8Au32, ini: 0xFE8Bu32, med: 0xFE8Cu32 }), // ئ
+        0x0627u32 => .Some(Forms { iso: 0xFE8Du32, fin: 0xFE8Eu32, ini: 0u32, med: 0u32 }), // ا
+        0x0628u32 => .Some(Forms { iso: 0xFE8Fu32, fin: 0xFE90u32, ini: 0xFE91u32, med: 0xFE92u32 }), // ب
+        0x0629u32 => .Some(Forms { iso: 0xFE93u32, fin: 0xFE94u32, ini: 0u32, med: 0u32 }), // ة
+        0x062Au32 => .Some(Forms { iso: 0xFE95u32, fin: 0xFE96u32, ini: 0xFE97u32, med: 0xFE98u32 }), // ت
+        0x062Bu32 => .Some(Forms { iso: 0xFE99u32, fin: 0xFE9Au32, ini: 0xFE9Bu32, med: 0xFE9Cu32 }), // ث
+        0x062Cu32 => .Some(Forms { iso: 0xFE9Du32, fin: 0xFE9Eu32, ini: 0xFE9Fu32, med: 0xFEA0u32 }), // ج
+        0x062Du32 => .Some(Forms { iso: 0xFEA1u32, fin: 0xFEA2u32, ini: 0xFEA3u32, med: 0xFEA4u32 }), // ح
+        0x062Eu32 => .Some(Forms { iso: 0xFEA5u32, fin: 0xFEA6u32, ini: 0xFEA7u32, med: 0xFEA8u32 }), // خ
+        0x062Fu32 => .Some(Forms { iso: 0xFEA9u32, fin: 0xFEAAu32, ini: 0u32, med: 0u32 }), // د
+        0x0630u32 => .Some(Forms { iso: 0xFEABu32, fin: 0xFEACu32, ini: 0u32, med: 0u32 }), // ذ
+        0x0631u32 => .Some(Forms { iso: 0xFEADu32, fin: 0xFEAEu32, ini: 0u32, med: 0u32 }), // ر
+        0x0632u32 => .Some(Forms { iso: 0xFEAFu32, fin: 0xFEB0u32, ini: 0u32, med: 0u32 }), // ز
+        0x0633u32 => .Some(Forms { iso: 0xFEB1u32, fin: 0xFEB2u32, ini: 0xFEB3u32, med: 0xFEB4u32 }), // س
+        0x0634u32 => .Some(Forms { iso: 0xFEB5u32, fin: 0xFEB6u32, ini: 0xFEB7u32, med: 0xFEB8u32 }), // ش
+        0x0635u32 => .Some(Forms { iso: 0xFEB9u32, fin: 0xFEBAu32, ini: 0xFEBBu32, med: 0xFEBCu32 }), // ص
+        0x0636u32 => .Some(Forms { iso: 0xFEBDu32, fin: 0xFEBEu32, ini: 0xFEBFu32, med: 0xFEC0u32 }), // ض
+        0x0637u32 => .Some(Forms { iso: 0xFEC1u32, fin: 0xFEC2u32, ini: 0xFEC3u32, med: 0xFEC4u32 }), // ط
+        0x0638u32 => .Some(Forms { iso: 0xFEC5u32, fin: 0xFEC6u32, ini: 0xFEC7u32, med: 0xFEC8u32 }), // ظ
+        0x0639u32 => .Some(Forms { iso: 0xFEC9u32, fin: 0xFECAu32, ini: 0xFECBu32, med: 0xFECCu32 }), // ع
+        0x063Au32 => .Some(Forms { iso: 0xFECDu32, fin: 0xFECEu32, ini: 0xFECFu32, med: 0xFED0u32 }), // غ
+        0x0640u32 => .Some(Forms { iso: 0x0640u32, fin: 0x0640u32, ini: 0x0640u32, med: 0x0640u32 }), // ـ (Tatweel)
+        0x0641u32 => .Some(Forms { iso: 0xFED1u32, fin: 0xFED2u32, ini: 0xFED3u32, med: 0xFED4u32 }), // ف
+        0x0642u32 => .Some(Forms { iso: 0xFED5u32, fin: 0xFED6u32, ini: 0xFED7u32, med: 0xFED8u32 }), // ق
+        0x0643u32 => .Some(Forms { iso: 0xFED9u32, fin: 0xFEDAu32, ini: 0xFEDBu32, med: 0xFEDCu32 }), // ك
+        0x0644u32 => .Some(Forms { iso: 0xFEDDu32, fin: 0xFEDEu32, ini: 0xFEDFu32, med: 0xFEE0u32 }), // ل
+        0x0645u32 => .Some(Forms { iso: 0xFEE1u32, fin: 0xFEE2u32, ini: 0xFEE3u32, med: 0xFEE4u32 }), // م
+        0x0646u32 => .Some(Forms { iso: 0xFEE5u32, fin: 0xFEE6u32, ini: 0xFEE7u32, med: 0xFEE8u32 }), // ن
+        0x0647u32 => .Some(Forms { iso: 0xFEE9u32, fin: 0xFEEAu32, ini: 0xFEEBu32, med: 0xFEECu32 }), // ه
+        0x0648u32 => .Some(Forms { iso: 0xFEEDu32, fin: 0xFEEEu32, ini: 0u32, med: 0u32 }), // و
+        0x0649u32 => .Some(Forms { iso: 0xFEEFu32, fin: 0xFEF0u32, ini: 0u32, med: 0u32 }), // ى
+        0x064Au32 => .Some(Forms { iso: 0xFEF1u32, fin: 0xFEF2u32, ini: 0xFEF3u32, med: 0xFEF4u32 }), // ي
+        // Extended Persian/Urdu letters commonly used alongside Arabic
+        0x067Eu32 => .Some(Forms { iso: 0xFB56u32, fin: 0xFB57u32, ini: 0xFB58u32, med: 0xFB59u32 }), // پ
+        0x0686u32 => .Some(Forms { iso: 0xFB7Au32, fin: 0xFB7Bu32, ini: 0xFB7Cu32, med: 0xFB7Du32 }), // چ
+        0x0698u32 => .Some(Forms { iso: 0xFB8Au32, fin: 0xFB8Bu32, ini: 0u32, med: 0u32 }), // ژ
+        0x06A9u32 => .Some(Forms { iso: 0xFB8Eu32, fin: 0xFB8Fu32, ini: 0xFB90u32, med: 0xFB91u32 }), // ک
+        0x06AFu32 => .Some(Forms { iso: 0xFB92u32, fin: 0xFB93u32, ini: 0xFB94u32, med: 0xFB95u32 }), // گ
+        0x06CCu32 => .Some(Forms { iso: 0xFBFCu32, fin: 0xFBFDu32, ini: 0xFBFEu32, med: 0xFBFFu32 }), // ی
+        _ => .None,
+    }
+}
+
+/// Returns the Arabic joining category for `c`.
+pub fn joining_type(c: std.text.Char) -> JoiningType {
+    let cp: u32 = c
+    if cp == 0x200Du32 {
+        // Zero-Width Joiner forces joining on both sides
+        return .DualJoining
+    }
+    if classify(c) is .Nsm {
+        return .Transparent
+    }
+    if forms_for(cp) is .Some(f) {
+        if f.ini != 0u32 {
+            return .DualJoining
+        }
+        if f.fin != 0u32 {
+            return .RightJoining
+        }
+    }
+    .NonJoining
+}
+
+priv fn lam_alef_ligature(alef_cp: u32, join_prev: bool) -> Option<u32> {
+    match alef_cp {
+        0x0622u32 => .Some(if join_prev { 0xFEF6u32 } else { 0xFEF5u32 }), // لآ
+        0x0623u32 => .Some(if join_prev { 0xFEF8u32 } else { 0xFEF7u32 }), // لأ
+        0x0625u32 => .Some(if join_prev { 0xFEFAu32 } else { 0xFEF9u32 }), // لإ
+        0x0627u32 => .Some(if join_prev { 0xFEFCu32 } else { 0xFEFBu32 }), // لا
+        _ => .None,
+    }
+}
+
+priv fn joins_left(jt: JoiningType) -> bool {
+    jt is .DualJoining
+}
+
+priv fn joins_right(jt: JoiningType) -> bool {
+    jt is .DualJoining || jt is .RightJoining
+}
+
+/// Shapes Arabic letters in `text` into their contextual Presentation Forms-B glyphs,
+/// preserving non-Arabic text, transparent Tashkeel diacritics, and mandatory Lam-Alef ligatures.
+pub fn shape_arabic(text: str) -> str {
+    let chars: Vec<std.text.Char> = []
+    let at: u64 = 0u64
+    let n = text.len()
+    while at < n {
+        let dec = std.text.decode_char(text, at)
+        chars.push(dec.c)
+        at += dec.len
+    }
+    let len = chars.len()
+    if len == 0u64 {
+        return ""
+    }
+    let jtypes: Vec<JoiningType> = Vec.with_capacity(len)
+    for i in 0..len {
+        jtypes.push(joining_type(chars[i]))
+    }
+
+    let out: str = ""
+    std.text.reserve(mut out, n + n / 2u64)
+    let i: u64 = 0u64
+    while i < len {
+        let ch = chars[i]
+        let cp: u32 = ch
+        // Find previous non-transparent character
+        let prev_join = false
+        let p = i
+        while p > 0u64 {
+            p -= 1u64
+            if !(jtypes[p] is .Transparent) {
+                prev_join = joins_left(jtypes[p])
+                break
+            }
+        }
+
+        // Check mandatory Lam-Alef ligature (skipping transparent marks between Lam and Alef)
+        if cp == 0x0644u32 {
+            let k = i + 1u64
+            while k < len && (jtypes[k] is .Transparent) {
+                k += 1u64
+            }
+            if k < len {
+                let next_cp: u32 = chars[k]
+                if lam_alef_ligature(next_cp, prev_join) is .Some(lig) {
+                    if std.text.Char.check(lig) is .Some(lig_ch) {
+                        std.text.push_char(mut out, lig_ch)
+                    }
+                    // Preserve any transparent marks between Lam and Alef after the ligature
+                    for m in (i + 1u64)..k {
+                        std.text.push_char(mut out, chars[m])
+                    }
+                    i = k + 1u64
+                    continue
+                }
+            }
+        }
+
+        if forms_for(cp) is .Some(f) {
+            // Find next non-transparent character
+            let next_join = false
+            let q = i + 1u64
+            while q < len {
+                if !(jtypes[q] is .Transparent) {
+                    next_join = joins_right(jtypes[q])
+                    break
+                }
+                q += 1u64
+            }
+            let can_prev = prev_join && f.fin != 0u32
+            let can_next = next_join && f.ini != 0u32
+            let chosen: u32 = if can_prev && can_next && f.med != 0u32 {
+                f.med
+            } else if can_prev {
+                f.fin
+            } else if can_next {
+                f.ini
+            } else {
+                f.iso
+            }
+            let shaped = std.text.Char.check(chosen) ?? ch
+            std.text.push_char(mut out, shaped)
+        } else {
+            std.text.push_char(mut out, ch)
+        }
+        i += 1u64
+    }
+    out
+}

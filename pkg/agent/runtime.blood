@@ -1,0 +1,157 @@
+/// Effectful agent loop, MCP tool execution bridge, and deterministic trace recording.
+namespace agent
+
+/// LLM completion service provided at runtime or mocked in tests.
+pub service Model {
+    fn complete(request: Request) -> Response fails { Error }
+}
+
+/// Tool execution service bridged to `mcp.Tool.Result`.
+pub service ToolExecutor {
+    fn execute(call: ToolCall) -> mcp.Tool.Result
+}
+
+/// Structured audit event emitted during `run`.
+@derive(Eq, Show)
+pub enum TraceEvent {
+    ModelCalled { step: u64, usage: Usage, tool_call_count: u64 }
+    ToolAllowed { step: u64, id: str, name: str }
+    ToolDenied { step: u64, id: str, name: str, reason: str }
+    ToolCompleted { step: u64, id: str, name: str, is_error: bool }
+    Finished { steps: u64, total_tokens: u64 }
+}
+
+/// Configuration for one agent execution.
+@derive(Eq, Show)
+pub struct Config {
+    pub system_prompt: str = ""
+    pub tools: Vec<mcp.Tool> = []
+    pub policy: Policy = Policy {}
+}
+
+/// Final outcome and audit trail of `run`.
+@derive(Eq, Show)
+pub struct RunResult {
+    pub final_text: str
+    pub steps: u64
+    pub tool_calls_executed: u64
+    pub usage: Usage
+    pub messages: Vec<Message>
+    pub trace: Vec<TraceEvent>
+}
+
+/// Flattens `mcp.Tool.Result` content blocks into plain text suitable for a tool message.
+pub fn render_tool_result(result: mcp.Tool.Result) -> str {
+    let out: str = ""
+    for i in 0..result.content.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        match result.content[i] {
+            .Text { text } => out.push(text),
+            .Image { mime_type, .. } => out.push("[image: $mime_type]"),
+            .Audio { mime_type, .. } => out.push("[audio: $mime_type]"),
+            .Resource { resource } => match resource {
+                .Text { text, .. } => out.push(text),
+                .Blob { uri, .. } => out.push("[resource blob: $uri]"),
+            },
+            .ResourceLink { uri, name, .. } => out.push("[resource: $name ($uri)]"),
+        }
+    }
+    out
+}
+
+/// Executes the Observe -> Think -> Policy Check -> Act loop until the model finishes
+/// without tool calls or a configured policy budget is reached.
+pub fn run(config: Config, user_prompt: str) -> RunResult needs { Model, ToolExecutor } fails { Error } {
+    let messages: Vec<Message> = []
+    if !config.system_prompt.is_empty() {
+        messages.push(Message.system(config.system_prompt.clone()))
+    }
+    messages.push(Message.user(user_prompt.clone()))
+
+    let trace: Vec<TraceEvent> = []
+    let usage = Usage {}
+    let tool_calls_executed: u64 = 0u64
+
+    for step in 1..=config.policy.max_steps {
+        let req = Request {
+            messages: messages.clone(),
+            tools: config.tools.clone(),
+            step,
+        }
+        let resp = Model.complete(req)?
+        usage.add(resp.usage)
+        trace.push(.ModelCalled {
+            step,
+            usage: resp.usage,
+            tool_call_count: resp.tool_calls.len(),
+        })
+
+        if config.policy.max_tokens is .Some(limit) {
+            let used = usage.total()
+            if used > limit {
+                fail Error.TokenBudgetExceeded { used, limit }
+            }
+        }
+
+        if resp.tool_calls.is_empty() {
+            let final_text = resp.text.clone()
+            messages.push(Message.assistant(resp.text))
+            trace.push(.Finished { steps: step, total_tokens: usage.total() })
+            return RunResult {
+                final_text,
+                steps: step,
+                tool_calls_executed,
+                usage,
+                messages,
+                trace,
+            }
+        }
+
+        let calls = resp.tool_calls.clone()
+        messages.push(Message.assistant_calls(resp.text, resp.tool_calls))
+
+        for i in 0..calls.len() {
+            let call = calls[i]
+            match config.policy.check_tool(call.name, config.tools.view_of()) {
+                .Deny { reason } => {
+                    trace.push(.ToolDenied {
+                        step,
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        reason: reason.clone(),
+                    })
+                    messages.push(Message.tool_result(
+                        call.id.clone(),
+                        "policy denied: $reason",
+                        true,
+                    ))
+                },
+                .Allow => {
+                    if tool_calls_executed >= config.policy.max_tool_calls {
+                        fail Error.ToolBudgetExceeded { max_tool_calls: config.policy.max_tool_calls }
+                    }
+                    tool_calls_executed += 1u64
+                    trace.push(.ToolAllowed {
+                        step,
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                    })
+                    let result = ToolExecutor.execute(call)
+                    let is_err = result.is_error()
+                    let rendered = render_tool_result(result)
+                    trace.push(.ToolCompleted {
+                        step,
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        is_error: is_err,
+                    })
+                    messages.push(Message.tool_result(call.id.clone(), rendered, is_err))
+                },
+            }
+        }
+    }
+
+    fail Error.StepBudgetExceeded { max_steps: config.policy.max_steps }
+}
